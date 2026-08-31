@@ -47,7 +47,7 @@ Solid arrows carry the request, dotted ones the response.
 
 - **One Python file** server + **one Python file** CLI, ~500 lines total. No npm. No frameworks.
 - **Custom Figma plugin**, ~250 lines (JS + HTML). Imported in dev mode — no publishing.
-- **20 helpers** baked into the plugin runtime as `h.*` so scripts stay short and safe (`h.bF`, `h.setText`, `h.withFonts`, `h.frame`, `h.hex`, `h.sel`, …).
+- **22 helpers** baked into the plugin runtime as `h.*` so scripts stay short and safe (`h.bF`, `h.setText`, `h.withFonts`, `h.frame`, `h.hex`, `h.sel`, …).
 - **11 high-level CLI subcommands** for common ops (`doctor`, `sel`, `tree`, `find`, `text`, `variant`, `clone`, `rm`, `icomp`, …).
 - **`figmosha doctor`** walks the whole chain — bridge, plugin, round trip, which file is open — and names the fix at whichever link is broken.
 - **Smart error hints** in responses — when a script fails with a known-pattern error, the response includes a `hint` field telling you how to fix it.
@@ -338,6 +338,8 @@ new Function("figma", "print", "h", `return (async () => { <YOUR CODE> })();`)(f
 | `await h.bF(node, idx, varOrId)` | Bind fill paint at `idx` to variable (handles frozen-array dance) |
 | `await h.bS(node, idx, varOrId)` | Bind stroke paint to variable |
 | `await h.bN(node, prop, varOrId)` | Bind numeric prop (radius, padding, size, itemSpacing, …) |
+| `await h.batch(parent, fn)` | Suspend a frame's auto-layout for a bulk edit — **103x** on an 800-child frame |
+| `await h.gotoPage(nameOrId)` | Switch page (`figma.currentPage = p` throws under dynamic-page) |
 | `h.findByName(root, name)` | First descendant with exact name |
 | `h.findAllByName(root, name)` | All descendants with exact name |
 | `h.dumpTree(node, {maxDepth, showSize, showText, showLayout})` | Indented tree string |

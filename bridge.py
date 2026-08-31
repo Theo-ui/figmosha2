@@ -29,6 +29,7 @@ PLUGINS: dict = {}        # conn_id -> {"ws", "fileKey", "name", "docSig"}
 SLOT_PROBE_TIMEOUT = 1.0  # how long an incumbent connection has to answer a ping
 LOCKS: dict = {}          # conn_id -> asyncio.Lock — one exec at a time per file
 ABANDONED: dict = {}      # rid -> {"conn", "t0", "timeout"} — timed out, may still be running
+SLOW_EXEC_S = 1.0         # log execs slower than this — the Figma UI is frozen for their whole duration
 
 # Host: values accepted in the Host header. Populated in main() from the bind
 # address. Empty set means "don't check" — chosen when the user binds a
@@ -153,6 +154,12 @@ async def _still_alive(info, timeout: float = SLOT_PROBE_TIMEOUT) -> bool:
         return False
     finally:
         info.pop("pong", None)
+
+
+def _preview(code: str, n: int = 110) -> str:
+    """One-line gist of a script, for the slow-exec log."""
+    flat = " ".join(code.split())
+    return flat[:n] + ("…" if len(flat) > n else "")
 
 
 def _label(conn_id: str) -> str:
@@ -434,7 +441,16 @@ async def _dispatch(target_ws, conn_id, code, timeout, force) -> web.Response:
                 "logs": list(entry.get("logs", [])),
             }, status=504)
 
-        return _reply(PENDING[rid], result)
+        entry = PENDING[rid]
+        response = _reply(entry, result)
+        # Plugin code runs on the Figma file's main thread and never yields, so
+        # the file's UI is frozen for exactly as long as the script runs. Make
+        # that visible instead of leaving the user to guess why Figma hung.
+        elapsed = time.time() - entry["t0"]
+        if elapsed >= SLOW_EXEC_S:
+            print(f"[slow] {rid[:8]} {_label(conn_id)} froze the UI for "
+                  f"{elapsed:.1f}s | {_preview(code)}")
+        return response
     finally:
         # Always reap, including on client disconnect / task cancellation —
         # otherwise /status `pending` inflates permanently.

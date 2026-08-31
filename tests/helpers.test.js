@@ -33,6 +33,9 @@ const figma = {
   createFrame: makeFrame,
   currentPage: { selection: [] },
   variables: {},
+  // postIdentity() runs at load time and reads both of these.
+  root: { name: "Stub File", children: [] },
+  setCurrentPageAsync: async () => {},
 };
 
 // code.js is written for the plugin sandbox: evaluate it with our stub in scope
@@ -101,5 +104,49 @@ check("sel maps selection", h.sel(), [
   { id: "1:2", name: "Btn", type: "FRAME", w: 100, h: 40 },
 ]);
 
-console.log(failed ? `\n${failed} FAILED` : "\nall helper checks passed");
-process.exit(failed ? 1 : 0);
+// batch — suspends auto-layout around a bulk edit, restores layoutMode after.
+// Writing to a child of an auto-layout frame reflows the whole sibling list, so
+// a full-set edit is O(n^2); measured 63.8x on 800 children.
+(async () => {
+  const al = makeFrame();
+  al.layoutMode = "VERTICAL";
+  let seenInside = null;
+  const ret = await h.batch(al, async () => { seenInside = al.layoutMode; return "done"; });
+  check("batch suspends layout inside", seenInside, "NONE");
+  check("batch restores layoutMode", al.layoutMode, "VERTICAL");
+  check("batch passes the return value through", ret, "done");
+
+  // A throw must not leave the frame with its layout switched off.
+  const al2 = makeFrame();
+  al2.layoutMode = "HORIZONTAL";
+  let caught = null;
+  try { await h.batch(al2, async () => { throw new Error("boom"); }); }
+  catch (e) { caught = e.message; }
+  check("batch rethrows", caught, "boom");
+  check("batch restores layoutMode after a throw", al2.layoutMode, "HORIZONTAL");
+
+  // Nothing to suspend on a plain frame — must not invent a layoutMode.
+  const plain = makeFrame();
+  const r2 = await h.batch(plain, async () => "ran");
+  check("batch is a no-op without auto-layout", [r2, plain.layoutMode], ["ran", undefined]);
+
+  const nested = makeFrame();
+  nested.layoutMode = "NONE";
+  await h.batch(nested, async () => {});
+  check("batch leaves layoutMode NONE alone", nested.layoutMode, "NONE");
+
+  // gotoPage — dynamic-page forbids `figma.currentPage = page`
+  figma.root.children = [{ id: "0:1", name: "Cover" }, { id: "0:2", name: "Components" }];
+  let went = null;
+  figma.setCurrentPageAsync = async (pg) => { went = pg.name; };
+  await h.gotoPage("Components");
+  check("gotoPage by name", went, "Components");
+  await h.gotoPage("0:1");
+  check("gotoPage by id", went, "Cover");
+  let missed = false;
+  try { await h.gotoPage("Nope"); } catch (e) { missed = /no page named/.test(e.message); }
+  check("gotoPage names the pages it has", missed, true);
+
+  console.log(failed ? `\n${failed} FAILED` : "\nall helper checks passed");
+  process.exit(failed ? 1 : 0);
+})();

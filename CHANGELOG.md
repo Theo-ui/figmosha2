@@ -8,6 +8,64 @@ After upgrading, **re-run the plugin in Figma** — a running plugin keeps the
 code it started with, so new helpers won't exist until you do. If
 `plugin/manifest.json` changed, re-*import* it rather than just re-running.
 
+## [2.3.0] — 2026-08-31
+
+Everything here comes from tracking down "figmosha freezes Figma for ~10 seconds".
+The bridge was never the cause — a trivial exec round-trips in ~1ms. Plugin code
+runs on the Figma file's main thread and never yields, so **the UI is frozen for
+exactly as long as the script runs**, and the scripts were slow for three reasons.
+
+### Fixed
+
+- **`plugin/manifest.json` was missing `"documentAccess": "dynamic-page"`**, so the
+  plugin ran in the legacy full-document model: opening it force-loaded *every* page
+  of the file and pinned them in memory for the session — 754,689 nodes across 14
+  pages on the product file this was found on, 21 pages on its design-system file.
+  It also made `figma.root.findAll()` silently possible — measured at **97,838ms**
+  of frozen UI on that file. Now it throws in 1ms. `CLAUDE.md` had claimed
+  dynamic-page for months while the manifest said otherwise.
+- **`tests/helpers.test.js` could not run** — the stubbed `figma` had no `root`, which
+  `postIdentity()` reads at load time. Fixed, and the suite covers the new helpers.
+
+### Added
+
+- **`await h.batch(parent, fn)`** — suspends a frame's auto-layout around a bulk edit.
+  Every write to a child of an auto-layout frame reflows the whole sibling list, so
+  editing N of N children is **O(N²)**; the cost scales with sibling count, not nesting
+  depth (50/200/800 siblings = 0.58/2.3/9.5ms *per write*). 800 writes into an
+  800-child frame: **5,152ms → 50ms (103×)**, geometry identical. Only `layoutMode` is
+  saved and restored — spacing, padding, both sizing modes, both alignments,
+  `layoutWrap`, frame size and every child's `layoutAlign`/`layoutGrow`/
+  `layoutPositioning` survive the round trip untouched. Restores on throw; no-op on a
+  frame without auto-layout.
+- **`await h.gotoPage(nameOrId)`** — dynamic-page rejects `figma.currentPage = page`.
+- **Slow-exec logging.** Any exec over `SLOW_EXEC_S` (1s) logs
+  `[slow] <rid> <file> froze the UI for Xs | <script>`, so a freeze is attributable
+  instead of mysterious.
+
+### Changed
+
+- `CLAUDE.md` gains a **§Why Figma freezes** with the measured cost table, and the
+  rule that follows from it: scope every sweep to a node id, chunk across execs (Figma
+  only repaints *between* them — `h.ck()` buys cancellation, not responsiveness), and
+  wrap bulk edits in `h.batch`.
+- **Corrected a documented gotcha that was wrong.** "`appendChild` before `layoutMode`
+  or the settings are silently dropped" is not true — a detached frame accepts
+  `layoutMode`, `resize`, both sizing modes, spacing, padding and radius, and all of it
+  reads back correctly once parented. Configuring before parenting is 9% cheaper
+  (281ms vs 309ms per 150 children), not the trap it was written up as.
+
+### Notes
+
+- `setTimeout` exists in the sandbox but is **not** a usable yield point — a
+  `setTimeout`-based yield loop hung past 40s on three consecutive runs. There is no
+  way to hand a frame back mid-script; between execs is the only place Figma repaints.
+- Each Figma tab has its own main thread: a 4s burn in one file left execs on two other
+  connected files at 0.0s. A freeze is confined to the file being driven.
+- Unrelated 10s stall worth knowing: when Figma Desktop loses document sync, a write
+  blocks for exactly 10s and fails with *"Unable to establish connection to Figma after
+  10 seconds"*. Seen 4× in one window, then gone; the same call ran in 0–3ms after.
+
 ## [2.2.0] — 2026-08-28
 
 ### Added

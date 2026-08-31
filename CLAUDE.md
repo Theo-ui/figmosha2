@@ -68,8 +68,9 @@ shared document and one shared undo stack. Without it, two scripts yield to each
   a read-modify-write split across two calls still lets the other writer land in the gap.
 - **Reads: pass `--parallel`** (`{"parallel": true}`) to bypass the lock and fan out. **Read-only
   scripts only** — a parallel writer interleaves exactly as before.
-- Keep each exec ~10s and chunk sweeps (≤25 nodes). A long script now genuinely blocks that file, so
-  other callers wait on the lock and can hit their own timeout.
+- Keep each exec short and chunk sweeps. A long script blocks that file, so other callers wait on
+  the lock and can hit their own timeout — **and the file's Figma UI is frozen the whole time**
+  (see §Why Figma freezes).
 
 **A 504 does not mean the write didn't happen.** Nothing can kill a script already running in the
 sandbox, so on timeout the bridge marks it **abandoned** and returns 504 with a `warning` and the `rid`.
@@ -103,6 +104,60 @@ two agents meant to change the same node. Overlapping writers = last write wins,
 **ownership of mains / variants / variables — not by frame or screen**: a main-component or variable edit
 propagates file-wide, into frames the other writer has already verified.
 
+### Why Figma freezes while you drive it
+
+**Plugin code runs on that file's main thread and never yields, so the Figma UI is frozen for
+exactly as long as your script runs.** There is no way to hand a frame back mid-script: 200
+`await`s cost 16ms total, and `setTimeout` is not a usable yield point (a `setTimeout`-based
+yield loop hung past 40s on three runs). The only place Figma repaints is **between execs**.
+
+The bridge itself adds nothing — a trivial exec round-trips in ~1ms. Every freeze is your script.
+
+Measured 2026-08-31, and the numbers are not intuitive:
+
+| | cost |
+|---|---|
+| `findAll` on a 2,394-node page + reading 8 properties on 1,000 nodes | 56ms + 180ms |
+| 20x `setProperties` (variant swap) · 20x instance `clone` | 10ms · 16ms |
+| **`figma.root.findAll()` on a 754,689-node file** | **97,838ms** |
+| the same 754k nodes walked page by page instead | 18,000ms |
+| `resize()` x300 outside auto-layout · inside it | 25ms · 850ms |
+
+**Reads are cheap. Node count and auto-layout reflow are what cost you.** Three rules follow:
+
+1. **Scope every sweep to a node id, never a page and never `figma.root`.**
+   `(await h.node(frameId)).findAll(...)`. Under dynamic-page `figma.root.findAll` now throws
+   instead of silently costing 98 seconds, but a page-level `findAll` is still yours to get wrong —
+   a single page in a mature product file can be 438,560 nodes on its own.
+2. **Chunk across `/exec` calls, not inside one.** Figma only repaints between execs. `h.ck()`
+   chunking buys *cancellation*, not responsiveness.
+3. **Wrap bulk edits in `h.batch`.** Every write to a child of an auto-layout frame reflows the
+   whole sibling list, so editing N of N children is **O(N^2)** — the cost scales with sibling
+   count, not nesting depth (50/200/800 siblings = 0.58/2.3/9.5ms *per write*). 800 writes into an
+   800-child frame: **5,152ms straight in, 50ms wrapped (103x)**, geometry identical.
+
+```js
+// NOT this — 5.2s of frozen Figma
+for (const row of table.children) row.resize(w, 32)
+
+// this — 50ms, same result
+await h.batch(table, async () => { for (const row of table.children) row.resize(w, 32) })
+```
+
+`h.batch` saves and restores only `layoutMode`; itemSpacing, padding, both sizing modes, both
+alignments, `layoutWrap`, the frame size and every child's `layoutAlign` / `layoutGrow` /
+`layoutPositioning` all survive the round trip untouched (verified). It restores on throw, and
+is a no-op on a frame that has no auto-layout.
+
+**The bridge logs anything over 1s** as `[slow] <rid> <file> froze the UI for Xs | <script>` in
+`/tmp/figmosha-bridge.log`. Check it when Figma feels stuck.
+
+> ⚠️ A separate 10s freeze exists that is **not** your script: when Figma Desktop loses its
+> document-sync connection, a write blocks for exactly 10s and fails with *"Unable to establish
+> connection to Figma after 10 seconds"*. Seen 4x in one window on 2026-08-31, then gone; the same
+> call ran in 0-3ms afterwards. If a `[slow]` line shows ~10s on a trivial write, suspect this, not
+> the script.
+
 If the bridge isn't running: `bash start-bridge.sh` (runs in tmux `figmosha-bridge`; logs at `/tmp/figmosha-bridge.log`).
 
 If the plugin isn't connected: tell the user — `Plugins → Development → Figmosha Bridge → Run`.
@@ -117,6 +172,8 @@ The plugin runtime exposes a small helper namespace. Use these to keep scripts s
 | `await h.bS(node, idx, varOrId)` | Bind stroke paint to variable |
 | `await h.bN(node, prop, varOrId)` | Bind numeric prop (radius, padding, size...) |
 | `h.ck()` | Throws if the bridge abandoned this run — call it each loop iteration in a sweep |
+| `await h.batch(parent, fn)` | **Suspend a frame's auto-layout for a bulk edit — 100x on a big frame** |
+| `await h.gotoPage(nameOrId)` | Switch page (`figma.currentPage = p` throws under dynamic-page) |
 | `h.findByName(root, name)` | First descendant by exact name |
 | `h.findAllByName(root, name)` | All descendants by exact name |
 | `h.dumpTree(node, {maxDepth, showSize, showText, showLayout})` | Indented tree string |
@@ -210,9 +267,14 @@ The bridge **adds a `hint` field** when it recognizes a common error (fills/stro
 
 ## Conventions
 
-### Use async APIs
+### Use async APIs — and only the current page is loaded
 
-The plugin runs under dynamic-page documentAccess where lookups are async:
+The manifest declares `"documentAccess": "dynamic-page"` (set 2026-08-31; before that it was
+missing and the plugin silently ran in the legacy model, force-loading **all** pages of every
+connected file — 754,689 nodes on the file this was found on — and holding them in memory for
+the session).
+
+Lookups are async:
 
 ```js
 const node = await figma.getNodeByIdAsync(id)        // or: await h.node(id)
@@ -221,21 +283,26 @@ const cols = await figma.teamLibrary.getAvailableLibraryVariableCollectionsAsync
 const comp = await figma.importComponentByKeyAsync(key)  // or: await h.importComp(key)
 ```
 
-### Auto-layout: order matters
+Three things now throw instead of quietly costing seconds. All three are a *good* error — each
+one used to be a freeze:
 
-`resize()` / spacing / sizing modes are ignored if set before `layoutMode`:
+| what | error | do instead |
+|---|---|---|
+| `figma.root.findAll(...)` | `Cannot call with documentAccess: dynamic-page without calling figma.loadAllPagesAsync` | scope to a node: `(await h.node(id)).findAll(...)` |
+| `otherPage.children` | `Cannot access property 'children' on a page that has not been explicitly loaded` | `await otherPage.loadAsync()`, or `await h.gotoPage(name)` |
+| `figma.currentPage = page` | `Use figma.setCurrentPageAsync` | `await h.gotoPage(nameOrId)` |
 
-```js
-const f = figma.createFrame()
-parent.appendChild(f)            // 1. into tree first
-f.layoutMode = "VERTICAL"        // 2. layoutMode
-f.resize(400, 100)               // 3. size
-f.primaryAxisSizingMode = "AUTO" // 4. sizing
-f.itemSpacing = 16               // 5. spacing/padding
-f.paddingTop = 24
-```
+A page's **`name` and `id` stay readable** without loading it, so enumerating pages is free.
+`await figma.loadAllPagesAsync()` is the escape hatch for a genuinely document-wide job — it is
+the 98-second path, so make it a deliberate choice, not a habit.
 
-`h.frame` does all of that in the right order — prefer it:
+Verified unaffected by the switch: `getNodeByIdAsync`, `getMainComponentAsync`, `h.variantsOf`
+(reads the component set's children), `setProperties`, `clone`, `h.frame`, `h.setText` + font
+loading, `h.bF`/`h.bS` variable binding, and `teamLibrary`.
+
+### Auto-layout: `h.frame` handles the order
+
+`h.frame` applies layoutMode → size → sizing → spacing/padding for you — prefer it:
 
 ```js
 const f = h.frame(parent, {
@@ -243,6 +310,14 @@ const f = h.frame(parent, {
   fill: "#ffffff", radius: 8, name: "Card",
 })
 ```
+
+> **Corrected 2026-08-31.** This section used to say `parent.appendChild(f)` had to come *first* or
+> the settings were silently dropped. That is not true: a fully detached frame accepts `layoutMode`,
+> `resize`, both sizing modes, spacing, padding and radius, and every value reads back correctly
+> after it is parented. Configuring before parenting is also marginally cheaper (281ms vs 309ms per
+> 150 children), because it costs one reflow instead of several — but it is a 9% effect, not the
+> ordering trap it was written up as. What *does* matter for order is `layoutMode` before the
+> sizing/spacing properties that only exist once auto-layout is on.
 
 ### Two-stage workflow for big builds
 
