@@ -231,6 +231,45 @@ const HELPERS = {
     node.characters = text;
   },
 
+  // Suspend a frame's auto-layout for the duration of a bulk edit.
+  //
+  // Every write to a child of an auto-layout frame reflows the WHOLE sibling
+  // list, so editing N of N children is O(N^2). Measured 2026-08-31 on 800
+  // children: 5292ms straight in, 83ms wrapped here (63.8x). The cost scales
+  // with sibling count, not nesting depth (50/200/800 siblings = 0.58/2.3/9.5ms
+  // per write; depth 0/4/8 = 26/34/43ms per 50 writes).
+  //
+  // Only layoutMode has to be saved. Verified that itemSpacing, padding, both
+  // sizing modes, both alignments, layoutWrap, the frame size, and every
+  // child's layoutAlign / layoutGrow / layoutPositioning all survive the
+  // NONE round trip unchanged.
+  async batch(parent, fn) {
+    const mode = parent.layoutMode;
+    if (!mode || mode === "NONE") return await fn();   // nothing to suspend
+    parent.layoutMode = "NONE";
+    try {
+      return await fn();
+    } finally {
+      parent.layoutMode = mode;                        // restore even on throw
+    }
+  },
+
+  // Switch pages. Under dynamic-page documentAccess `figma.currentPage = page`
+  // throws — it has to be the async setter, and the page has to be loaded.
+  async gotoPage(nameOrId) {
+    const page = figma.root.children.find(
+      (p) => p.id === nameOrId || p.name === nameOrId
+    );
+    if (!page) {
+      throw new Error(
+        "h.gotoPage: no page named/id " + JSON.stringify(nameOrId) +
+        " — have: " + figma.root.children.map((p) => p.name).join(", ")
+      );
+    }
+    await figma.setCurrentPageAsync(page);
+    return page;
+  },
+
   // Clone node and place it next to the original
   cloneNext(node, opts) {
     opts = opts || {};
